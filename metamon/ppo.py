@@ -80,8 +80,6 @@ vfn = ValueFunctionNetwork().to(device)
 
 vf_optimizer = torch.optim.SGD(vfn.parameters(), lr=1e-3)
 
-torch.autograd.set_detect_anomaly(True)
-
 discount_factor = 0.99
 
 episodes = 100
