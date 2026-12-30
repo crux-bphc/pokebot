@@ -97,10 +97,10 @@ for episode in range(episodes):
     truncated = False
 
     while not (terminated or truncated):
-        pred = pn(torch.tensor(obs["numbers"]))
+        pred = pn(torch.tensor(obs["numbers"], device=device))
         norm_pred = maxxer(pred)
 
-        res = numpy.random.choice(action_list, 1, p=norm_pred.detach().numpy())
+        res = numpy.random.choice(action_list, 1, p=norm_pred.detach().cpu().numpy())
         next_obs, reward, terminated, truncated, info = env.step(res[0])
 
         obs_list.append(obs["numbers"])
