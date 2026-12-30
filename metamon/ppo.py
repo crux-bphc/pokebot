@@ -1,17 +1,21 @@
-from metamon.env import get_metamon_teams
-from metamon.interface import DefaultObservationSpace, DefaultShapedReward, DefaultActionSpace, TokenizedObservationSpace
-from metamon.env import BattleAgainstBaseline
+import numpy
+import torch
 from metamon.baselines import get_baseline
 from metamon.data import ParsedReplayDataset
+from metamon.env import BattleAgainstBaseline, get_metamon_teams
+from metamon.interface import (
+    DefaultActionSpace,
+    DefaultObservationSpace,
+    DefaultShapedReward,
+    TokenizedObservationSpace,
+)
 from metamon.tokenizer import get_tokenizer
-import torch
-import numpy
 from torch import nn
 
 team_set = get_metamon_teams("gen1ou", "competitive")
 base_obs_space = DefaultObservationSpace()
 tokenized_space = TokenizedObservationSpace(
-    base_obs_space = base_obs_space,
+    base_obs_space=base_obs_space,
     tokenizer=get_tokenizer("DefaultObservationSpace-v0"),
 )
 reward_fn = DefaultShapedReward()
@@ -26,7 +30,12 @@ env = BattleAgainstBaseline(
     opponent_type=get_baseline("Gen1BossAI"),
 )
 
-device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
+device = (
+    torch.accelerator.current_accelerator().type
+    if torch.accelerator.is_available()
+    else "cpu"
+)
+
 
 class PolicyNetwork(nn.Module):
     def __init__(self):
@@ -36,17 +45,19 @@ class PolicyNetwork(nn.Module):
             nn.ReLU(),
             nn.Linear(100, 100),
             nn.ReLU(),
-            nn.Linear(100, 9)
+            nn.Linear(100, 9),
         )
+
     def forward(self, x):
         logits = self.linear_relu_stack(x)
         return logits
 
+
 pn = PolicyNetwork().to(device)
 
-policy_optimizer = torch.optim.SGD(pn.parameters(), lr = 1e-3)
+policy_optimizer = torch.optim.SGD(pn.parameters(), lr=1e-3)
 action_list = numpy.arange(1, 10)
-maxxer = nn.Softmax(dim=0)
+maxxer = nn.Softmax(dim=-1)
 
 
 class ValueFunctionNetwork(nn.Module):
@@ -57,15 +68,17 @@ class ValueFunctionNetwork(nn.Module):
             nn.ReLU(),
             nn.Linear(100, 100),
             nn.ReLU(),
-            nn.Linear(100, 1)
+            nn.Linear(100, 1),
         )
+
     def forward(self, x):
         logits = self.linear_relu_stack(x)
         return logits
 
+
 vfn = ValueFunctionNetwork().to(device)
 
-vf_optimizer = torch.optim.SGD(vfn.parameters(), lr = 1e-3)
+vf_optimizer = torch.optim.SGD(vfn.parameters(), lr=1e-3)
 
 torch.autograd.set_detect_anomaly(True)
 
@@ -73,71 +86,61 @@ discount_factor = 0.99
 
 episodes = 100
 for episode in range(episodes):
+    obs_list = []
+    action_taken_list = []
+    old_prob_list = []
     reward_list = []
-    batch_list = []
     obs, info = env.reset()
 
     print(f"episode no. {episode}")
     terminated = False
     truncated = False
 
-    while(not(terminated or truncated)):
-        pred = pn(torch.tensor(obs["numbers"]))
+    while not (terminated or truncated):
+        pred = pn(torch.tensor(obs["numbers"], device=device))
         norm_pred = maxxer(pred)
 
-        res = numpy.random.choice(action_list, 1, p=norm_pred.detach().numpy())
+        res = numpy.random.choice(action_list, 1, p=norm_pred.detach().cpu().numpy())
         next_obs, reward, terminated, truncated, info = env.step(res[0])
 
-        batch_list.append([obs["numbers"], res[0], reward, norm_pred[res[0]-1].detach()])
+        obs_list.append(obs["numbers"])
+        action_taken_list.append(res[0] - 1)
+        old_prob_list.append(norm_pred[res[0] - 1].detach())
         reward_list.append(reward)
         obs = next_obs
 
-    def reward_calc(index, length):
-        future_reward = 0
-        for i in range(index, length):
-            future_reward += (discount_factor ** (i - index)) * reward_list[i]
-        return future_reward
+    observations = torch.tensor(numpy.stack(obs_list), device=device)
+    actions = torch.tensor(numpy.array(action_taken_list), device=device)
+    old_probs = torch.stack(old_prob_list)
+
+    rewards = numpy.array(reward_list, dtype=numpy.float64)
+    discounts = discount_factor ** numpy.arange(len(rewards))
+    returns = numpy.cumsum((rewards * discounts)[::-1])[::-1] / discounts
+    returns = torch.tensor(returns.copy(), dtype=torch.float32, device=device)
 
     epochs = 5
+    ep = 0.1
 
-    advantage_list = []
-    value_list = []
-
-    for i in range(len(batch_list)):
-        advantage_list.append(reward_calc(i, len(reward_list)) - vfn(torch.tensor((batch_list[i][0]))).detach())
-        
-    advantages = torch.stack(advantage_list).detach()
-    advantages = (advantages - advantages.mean()) / (
-    advantages.std() + 1e-8
-    )
+    with torch.no_grad():
+        advantages = returns - vfn(observations).squeeze(-1)
+    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
     for i in range(epochs):
         print(f"epoch no. {i}")
-        ratio_list = []
 
-        for i in range(len(batch_list)):
-            predy = maxxer(pn(torch.tensor(batch_list[i][0])))
-            ratio_list.append((predy[batch_list[i][1]- 1]/batch_list[i][3].detach()))
+        probs = maxxer(pn(observations))
+        new_probs = probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+        ratios = new_probs / old_probs
 
-        ratio_list = torch.stack(ratio_list)
-
-        vloss = 0
-        for i in range(len(batch_list)):
-            value = vfn(torch.tensor(batch_list[i][0]))
-            vloss += (reward_calc(i, len(reward_list)) - value) ** 2
-
-        vloss = vloss/(len(advantage_list))
+        values = vfn(observations).squeeze(-1)
+        vloss = ((returns - values) ** 2).mean()
 
         vf_optimizer.zero_grad()
         vloss.backward()
         vf_optimizer.step()
 
-        ploss = 0
-        ep = 0.1
-        for i in range(len(ratio_list)):
-            ploss = ploss + torch.min(ratio_list[i] * advantages[i], torch.clamp((ratio_list[i]), min=(1-ep), max=(1+ep))*advantages[i])
-
-        ploss = -ploss / len(ratio_list)
+        clipped_ratios = torch.clamp(ratios, min=(1 - ep), max=(1 + ep))
+        ploss = -torch.min(ratios * advantages, clipped_ratios * advantages).mean()
 
         policy_optimizer.zero_grad()
         ploss.backward()
